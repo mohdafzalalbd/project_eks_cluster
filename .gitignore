@@ -1,0 +1,79 @@
+# ============================================================
+# .gitignore
+# Kaam: Yeh files/folders GitHub pe NAHI jaayenge
+# Security + unnecessary files ko exclude karna
+# ============================================================
+
+# ---- TERRAFORM ----
+
+.terraform/
+# ".terraform/" folder = provider plugins download hote hain
+# Bahut bada hota hai (100MB+) — GitHub pe nahi jaana chahiye
+# "terraform init" se dobara download ho jaata hai
+
+.terraform.lock.hcl
+# Provider versions lock file
+# Team mein sab ka same version ho — isliye
+# actually yeh RAKHNA chahiye GitHub pe!
+# Isliye comment out kar rahe hain:
+# .terraform.lock.hcl
+
+*.tfstate
+# "terraform.tfstate" = current infra ka state
+# BAHUT SENSITIVE — resource IDs, IPs sab hota hai
+# Kabhi GitHub pe mat daalo!
+
+*.tfstate.backup
+# State ka backup — yeh bhi sensitive hai
+
+terraform.tfvars
+# Tumhara VPC ID, Subnet IDs yahan hain
+# Sensitive values — GitHub pe nahi jaana chahiye
+# NOTE: agar sensitive values nahi hain toh
+# is line ko hata sakte ho
+
+*.tfvars
+# Koi bhi .tfvars file — safe rehna
+
+crash.log
+# Terraform crash hone pe yeh file banti hai
+# Logs mein sensitive info ho sakti hai
+
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+# Terraform override files — local testing ke liye hoti hain
+
+# ---- SSH KEYS ----
+
+*.pem
+*.ppk
+# SSH private keys — KABHI GitHub pe mat daalo!
+id_rsa
+id_rsa.pub
+id_ed25519
+id_ed25519.pub
+
+# ---- AWS CREDENTIALS ----
+
+.aws/
+credentials
+# AWS access keys — KABHI GitHub pe mat daalo!
+
+# ---- OS FILES ----
+
+.DS_Store
+# Mac ka hidden file — Windows/Linux pe kaam nahi aata
+
+Thumbs.db
+# Windows ka thumbnail cache
+
+# ---- EDITOR FILES ----
+
+.vscode/
+.idea/
+*.swp
+*.swo
+# VS Code, IntelliJ, Vim ke temporary files
+
