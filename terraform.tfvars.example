@@ -1,0 +1,26 @@
+project_name = "my-devops-lab"
+environment  = "learning"
+owner        = "platform-team"
+aws_region   = "ap-south-1"
+
+vpc_id           = "vpc-REPLACE_ME"
+public_subnet_id = "subnet-REPLACE_ME"
+
+private_subnet_1a_cidr = "10.0.2.0/24"
+private_subnet_1b_cidr = "10.0.3.0/24"
+
+az_1a = "ap-south-1a"
+az_1b = "ap-south-1b"
+
+cluster_name = "my-devops-lab-eks"
+eks_version  = "1.36"
+
+eks_public_access_cidrs = ["REPLACE_WITH_YOUR_PUBLIC_IP/32"]
+
+cluster_enabled_log_types = []
+
+node_instance_types     = ["t3.medium", "t3a.medium"]
+node_group_min_size     = 2
+node_group_desired_size = 2
+node_group_max_size     = 3
+node_disk_size          = 20

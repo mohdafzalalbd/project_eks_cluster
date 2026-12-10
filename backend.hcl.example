@@ -1,0 +1,9 @@
+# Purpose: Example configuration for the existing S3 Terraform backend.
+# Copy this file to backend.hcl before running terraform init.
+# IMPORTANT: Reuse the existing state bucket. Do not create a new bucket.
+
+bucket       = "payment-platform-tfstate-536202634942-ap-south-1"
+key          = "project_eks_cluster/terraform.tfstate"
+region       = "ap-south-1"
+encrypt      = true
+use_lockfile = true
