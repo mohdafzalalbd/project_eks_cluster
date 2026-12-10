@@ -131,3 +131,8 @@ variable "node_group_desired_size" {
   type        = number
   default     = 2
 }
+
+variable "jump_server_security_group_id" {
+  description = "Existing Jump Server security group allowed to access the EKS API"
+  type        = string
+}
