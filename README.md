@@ -1,362 +1,199 @@
-# AWS EKS Cluster on an Existing VPC — Terraform
+# Amazon EKS on an Existing AWS VPC — Terraform Learning Lab
 
-A beginner-friendly, hands-on AWS DevOps learning project that provisions an Amazon EKS cluster using Terraform.
+A reusable, hands-on AWS DevOps learning project. This repository provisions an Amazon EKS cluster with Terraform by reusing the VPC and Jump Server created by a separate repository.
 
-This repository is **Repository 02** in a two-repository learning setup:
+This is **Repository 02** in a two-repository workflow:
 
-1. **Repository 01 — Jump Server Automation:** creates the foundational VPC, public subnet, Internet Gateway, and SSM-managed Jump Server.
-2. **Repository 02 — EKS Cluster (this repository):** reuses that existing VPC and creates private subnets, NAT Gateway, EKS, worker nodes, IAM integration, and EKS add-ons.
+1. **Repository 01 — [AWS DevOps Jump Server Automation](https://github.com/mohdafzalalbd/aws-devops-jump-server-automation):** creates the foundational VPC, public subnet, Internet Gateway, security group, IAM instance profile and SSM-managed Jump Server.
+2. **Repository 02 — [AWS EKS Cluster](https://github.com/mohdafzalalbd/project_eks_cluster) (this repository):** reuses that network and creates private subnets, NAT Gateway, EKS, managed worker nodes, IAM/OIDC integration, add-ons and the EKS API access rule.
 
-The two repositories have separate Terraform configurations and separate state ownership. This repository does **not** create or own the VPC, public subnet, Internet Gateway, or Jump Server.
+> **Important:** These repositories have separate Terraform configurations and separate state. Repository 02 does not own the VPC, public subnet, Internet Gateway or Jump Server. Never point both repositories at the same Terraform state.
 
-> **Important:** The Jump Server's current EC2 role is intended for SSM access. It does not automatically grant permission to create EKS infrastructure. Configure an approved EKS provisioning role before running `terraform apply`. Do not store permanent AWS access keys on the Jump Server.
+## Contents
 
----
+- [What you will learn](#what-you-will-learn)
+- [Architecture and ownership](#architecture-and-ownership)
+- [Prerequisites](#prerequisites)
+- [End-to-end deployment](#end-to-end-deployment)
+- [Configure Repository 02](#configure-repository-02)
+- [Deploy and verify EKS](#deploy-and-verify-eks)
+- [Kubernetes practice](#kubernetes-practice)
+- [Troubleshooting](#troubleshooting)
+- [Cost and security](#cost-and-security)
+- [Destroy and rebuild](#destroy-and-rebuild)
+- [Git hygiene](#git-hygiene)
 
-## 1. What you will learn
+## What you will learn
 
-By completing this project, you will learn how to:
-
-- Deploy and connect to an AWS Jump Server using Systems Manager Session Manager (SSM).
+- Deploy and access a Jump Server using AWS Systems Manager Session Manager (SSM).
 - Work with two independent Git repositories and Terraform states.
-- Inspect and reuse an existing VPC and public subnet.
-- Design public and private subnet architecture across Availability Zones.
-- Provision a NAT Gateway and private routing.
-- Deploy an Amazon EKS control plane and managed Spot node group.
-- Configure EKS IAM roles, OIDC, and managed add-ons.
-- Configure `kubectl` and operate Kubernetes workloads.
-- Review Terraform plans and safely destroy only the infrastructure owned by this repository.
-- Preserve Terraform state in an existing versioned S3 backend.
+- Reuse an existing VPC and public subnet through Terraform data sources.
+- Create private subnets across two Availability Zones and configure NAT-based outbound connectivity.
+- Deploy an EKS control plane and managed Spot node group.
+- Configure IAM roles, OIDC, EKS managed add-ons and EBS CSI integration.
+- Troubleshoot the network path from a Jump Server to the private EKS API endpoint.
+- Use Terraform plan, apply, import, state and destroy safely.
 
-This is a practical learning lab. It is cost-conscious, but it is **not a production high-availability design**.
+This is a **cost-conscious learning lab**, not a production-ready highly available architecture.
 
----
+## Architecture and ownership
 
-## 2. Two-repository workflow
-
-### Repository 01 — Jump Server Automation
-
-GitHub repository:
-
-<https://github.com/mohdafzalalbd/aws-devops-jump-server-automation>
-
-This repository owns the foundational network and administration host.
-
-### Repository 02 — EKS Cluster
-
-GitHub repository:
-
-<https://github.com/mohdafzalalbd/project_eks_cluster>
-
-This repository owns the EKS layer and its private networking.
-
-### End-to-end lifecycle
-
-1. On your local WSL Ubuntu machine, deploy the Jump Server using Repository 01's canonical deployment script.
-2. Connect to the Jump Server using SSM Session Manager.
-3. From the Jump Server, clone Repository 02.
-4. Configure the EKS Terraform backend and variables.
-5. Confirm the Jump Server has an approved EKS provisioning identity.
-6. Run Terraform initialization, validation, and plan review.
-7. Apply the EKS plan.
-8. Configure `kubectl` and practise Kubernetes.
-9. Destroy EKS when the practice session is finished.
-10. Keep the Jump Server for the next session, or destroy it after EKS has been destroyed.
-
-You do not need to recreate the Jump Server every time you recreate EKS. You can keep it running while you repeatedly create and destroy the EKS layer, but remember that the Jump Server itself continues to incur charges.
-
----
-
-## 3. Architecture
-
-### Logical architecture diagram
+### Logical architecture
 
 ```mermaid
 flowchart TB
-    DEV["Developer workstation<br/>WSL Ubuntu"]
-    R1["GitHub Repository 01<br/>Jump Server Automation"]
-    R2["GitHub Repository 02<br/>EKS Terraform"]
+    DEV["Your workstation / WSL"]
+    R1["Repository 01<br/>Jump Server Automation"]
+    JS["Jump Server EC2<br/>Existing public subnet<br/>SSM managed"]
+    R2["Repository 02<br/>EKS Terraform"]
+    VPC["Existing VPC<br/>Owned by Repository 01"]
+    PUB["Existing public subnet"]
+    NAT["NAT Gateway + Elastic IP<br/>Owned by Repository 02"]
+    P1["Private subnet<br/>AZ 1"]
+    P2["Private subnet<br/>AZ 2"]
+    EKS["Amazon EKS control plane"]
+    NG["Managed worker node group<br/>Spot capacity"]
 
-    DEV -->|"Deploy using canonical script"| R1
+    DEV --> R1
+    R1 --> VPC
     DEV -->|"SSM Session Manager"| JS
-    JS -->|"Clone this repository"| R2
-    JS -->|"Terraform using approved EKS role"| EKS
-
-    subgraph AWS["AWS account — ap-south-1"]
-      subgraph VPC["Existing VPC — 10.0.0.0/16<br/>Owned by Repository 01"]
-        IGW["Internet Gateway"]
-        PUB["Existing public subnet<br/>10.0.1.0/24<br/>ap-south-1a"]
-        JS["Jump Server EC2<br/>SSM access"]
-        NAT["NAT Gateway + Elastic IP<br/>EKS project resource"]
-        RT["EKS private route table"]
-        PRIV1["Private subnet<br/>10.0.2.0/24<br/>ap-south-1a"]
-        PRIV2["Private subnet<br/>10.0.3.0/24<br/>ap-south-1b"]
-        IGW --- PUB
-        PUB --- JS
-        PUB --- NAT
-        NAT --- RT
-        RT --- PRIV1
-        RT --- PRIV2
-      end
-
-      EKS["Amazon EKS control plane<br/>AWS-managed service"]
-      NG["EKS managed Spot node group<br/>Worker nodes in private subnets"]
-      EKS --- NG
-      PRIV1 --- NG
-      PRIV2 --- NG
-    end
-
-    JS -->|"kubectl / private EKS endpoint"| EKS
+    JS -->|"Clone and run Terraform"| R2
+    R2 --> VPC
+    VPC --> PUB
+    PUB --> NAT
+    NAT --> P1
+    NAT --> P2
+    P1 --> NG
+    P2 --> NG
+    JS -->|"kubectl / HTTPS 443"| EKS
+    EKS --> NG
 ```
 
-### Understand the traffic flow
+### Network flow
 
-- The Jump Server runs in the existing public subnet.
-- The Jump Server is accessed using SSM; SSH inbound access is not required for the current SSM-only design.
-- The EKS worker nodes run in private subnets.
-- The private subnets use the NAT Gateway for supported outbound internet access, such as retrieving external container images.
-- The EKS control plane is an AWS-managed service. It is not the same thing as the worker nodes.
-- The EKS cluster has private and public API endpoint access enabled in this lab configuration. The public endpoint is restricted by `eks_public_access_cidrs`.
-- When running `kubectl` from the Jump Server, use the private endpoint path from inside the VPC.
+- The Jump Server runs in the existing public subnet created by Repository 01.
+- SSM is used for administration; inbound SSH is not required in this lab design.
+- EKS worker nodes run in two private subnets in separate Availability Zones.
+- The private subnets use one NAT Gateway for outbound internet access.
+- The EKS control plane is AWS-managed; worker nodes are EC2 instances in private subnets.
+- Public and private EKS API endpoint access are enabled by this lab configuration. The public endpoint is restricted by `eks_public_access_cidrs`.
+- When `kubectl` runs on the Jump Server, it can use the private EKS endpoint. The Jump Server security group must be allowed to reach TCP 443 on the EKS cluster security group.
 
 ### Resource ownership
 
 | Resource | Owner |
 |---|---|
-| VPC | Repository 01 — Jump Server |
-| Existing public subnet | Repository 01 — Jump Server |
-| Internet Gateway | Repository 01 — Jump Server |
-| Public route table and route | Repository 01 — Jump Server |
-| Jump Server EC2, security group, SSM role/profile | Repository 01 — Jump Server |
-| Two private subnets | Repository 02 — EKS |
-| NAT Gateway and Elastic IP | Repository 02 — EKS |
-| Private route table and associations | Repository 02 — EKS |
-| EKS cluster and cluster IAM role | Repository 02 — EKS |
-| EKS managed Spot node group and worker IAM role | Repository 02 — EKS |
-| OIDC provider | Repository 02 — EKS |
-| EKS managed add-ons | Repository 02 — EKS |
-| EBS CSI IAM role and policy | Repository 02 — EKS |
-| EKS discovery tags on the existing public subnet | Managed by Repository 02 |
+| VPC, public subnet, Internet Gateway and public routing | Repository 01 |
+| Jump Server EC2, security group, IAM role/profile and SSM setup | Repository 01 |
+| EKS private subnets | Repository 02 |
+| NAT Gateway, Elastic IP and private route table | Repository 02 |
+| EKS cluster and cluster IAM role | Repository 02 |
+| Managed node group and worker IAM role | Repository 02 |
+| OIDC provider and EBS CSI IAM integration | Repository 02 |
+| EKS managed add-ons | Repository 02 |
+| EKS API ingress rule from Jump Server SG on TCP 443 | Repository 02 |
+| Specific EKS discovery tags on existing public subnet | Repository 02 manages only those tag keys |
 
-**Ownership rule:** Repository 02 reads the existing VPC and public subnet. It must not create, replace, or destroy them. Always destroy the EKS stack before destroying the Jump Server stack.
+**Ownership rule:** Repository 02 reads the existing VPC and public subnet. It must not create or destroy them. Destroy EKS before destroying Repository 01 infrastructure.
 
----
+## Prerequisites
 
-## 4. Current lab configuration
+You need:
 
-The following values describe the last recorded lab setup. They are **reference values only**, not permanent identifiers. After a full lab teardown and rebuild, VPC IDs, subnet IDs, Internet Gateway IDs, route table IDs, EC2 instance IDs, private IPs, and public IPs may change. Always retrieve the new values from Repository 01 outputs and live AWS queries before configuring EKS. Do not copy old resource IDs blindly.
-
-| Setting | Current value |
-|---|---|
-| AWS account | `536202634942` |
-| AWS Region | `ap-south-1` |
-| Existing VPC ID | `vpc-08fa59cffde6d642d` |
-| Existing VPC CIDR | `10.0.0.0/16` |
-| Existing public subnet ID | `subnet-025c0265939dd09ba` |
-| Existing public subnet CIDR | `10.0.1.0/24` |
-| Existing public subnet AZ | `ap-south-1a` |
-| Jump Server instance ID | `i-0c32625086ef1137c` |
-| Jump Server private IP | `10.0.1.89` |
-| Jump Server IAM role | `my-devops-lab-learning-ec2-ssm-role` |
-| EKS project name | `my-devops-lab` |
-| Environment | `learning` |
-| EKS cluster name | `my-devops-lab-eks` |
-| EKS Kubernetes version | `1.36` |
-| Private subnet 1 | `10.0.2.0/24` — `ap-south-1a` |
-| Private subnet 2 | `10.0.3.0/24` — `ap-south-1b` |
-| Worker capacity | 2 desired, 2 minimum, 3 maximum |
-| Worker instance types | `t3.medium`, `t3a.medium` |
-| Worker capacity type | Spot |
-| Worker root volume | 20 GiB |
-
-The current public API allowlist was configured as `49.36.50.127/32` during the previous setup. **Do not assume this address is still current.** Recheck the public IP from the machine that will access the public EKS API.
-
----
-
-## 5. Prerequisites
-
-Before starting, make sure you have:
-
-- Access to the AWS account and Region used by the lab.
-- GitHub access to both repositories.
-- WSL Ubuntu on your local workstation.
-- AWS CLI configured locally for deploying the Jump Server.
-- Repository 01 deployed and its Jump Server in SSM Online state.
+- An AWS account and a Region where your selected EKS Kubernetes version is supported.
+- Git and access to both public GitHub repositories.
+- A local Linux/WSL workstation with AWS CLI configured for Repository 01.
+- Repository 01 deployed successfully, with the Jump Server showing **Online** in Systems Manager.
 - Permission to start an SSM session.
-- Terraform, AWS CLI v2, Git, and `kubectl` available on the Jump Server.
-- Two unused, non-overlapping private subnet CIDR ranges inside the existing VPC.
-- Two suitable Availability Zones in the selected Region.
-- An approved IAM identity with the permissions required to provision the EKS stack.
-- Access to the existing Terraform state bucket.
+- Terraform, AWS CLI v2 and `kubectl` available on the Jump Server. Repository 01's Ansible setup installs lab tools; verify versions on your instance.
+- An approved AWS identity with permissions to provision the EKS resources.
+- A dedicated S3 bucket for Repository 02's Terraform state, with versioning, encryption and public access blocking enabled.
+- Two unused, non-overlapping private subnet CIDRs inside the existing VPC.
+- Two available Availability Zones in the selected Region.
 
-Do not proceed if the EKS provisioning identity or backend access is not ready.
+### IAM warning
 
----
+The Jump Server's SSM instance role provides Systems Manager connectivity. It does **not** automatically grant permission to create EKS, networking or IAM resources.
 
-## 6. Step 1 — Deploy the Jump Server (Repository 01)
+Use an approved provisioning role with permissions required by this Terraform project. Prefer role assumption and least privilege. Do not store long-lived IAM user access keys on the Jump Server, in shell history, Terraform variables or Git. Do not treat broad AdministratorAccess as a permanent production solution.
 
-Do this on your **local WSL Ubuntu workstation**, not from this EKS repository.
+## End-to-end deployment
 
-The local repository path used in the lab is:
+### Step 1 — Deploy Repository 01 on your workstation
 
-```bash
-cd ~/112126/aws-devops-jump-server-automation
-```
+Follow the current instructions in [Repository 01](https://github.com/mohdafzalalbd/aws-devops-jump-server-automation). Its README explains local prerequisites, private configuration, S3 transfer bucket, Terraform/Ansible setup, deployment approval and SSM validation.
 
-Use Repository 01's canonical deployment orchestrator:
+Typical workflow after cloning and configuring Repository 01:
 
 ```bash
+git clone https://github.com/mohdafzalalbd/aws-devops-jump-server-automation.git
+cd aws-devops-jump-server-automation
+
+# Follow Repository 01 README to install prerequisites and configure .env.
+./scripts/setup.sh
+
+# Review the Terraform plan and approve only if it is correct.
 ./scripts/rebuild-jump-server.sh
 ```
 
-This is the intended workflow for the Jump Server project. It runs the project's Terraform and Ansible automation. Do not replace it with an unrelated manual Terraform workflow.
+Do not copy another person's `.env`, AWS profile, bucket name or Terraform variables. Use the example files and instructions to configure your own account.
 
-Wait for the deployment and Ansible run to complete successfully. Confirm that the EC2 instance is registered with Systems Manager.
+Wait for Terraform and Ansible to complete. Confirm that the Jump Server is registered and Online in Systems Manager.
 
-The current lab Jump Server was configured with tools including AWS CLI, Terraform, Docker, Docker Compose, `kubectl`, Helm, and `eksctl`. Verify installed versions on the actual instance rather than assuming they are unchanged.
+### Step 2 — Retrieve current Repository 01 outputs
 
-### Connect using SSM
-
-From your local workstation:
+From Repository 01's documented Terraform working directory, retrieve the outputs. These are the output names used by the lab:
 
 ```bash
-aws sts get-caller-identity
-aws ssm start-session \
-  --target <CURRENT_JUMP_SERVER_INSTANCE_ID> \
-  --region ap-south-1
+terraform output -raw vpc_id
+terraform output -raw public_subnet_id
+terraform output -raw jump_server_instance_id
+terraform output -raw jump_server_security_group_id
 ```
 
-Get the current instance ID from Repository 01's Terraform outputs or the EC2 console/CLI. Never assume the previous instance ID is still valid after recreation.
+Record the values for this deployment. If an output is unavailable in your version, inspect that repository's outputs or retrieve the live resource ID using AWS CLI. Never reuse IDs from an old deployment.
 
-Inside the Jump Server session, verify the machine and AWS identity:
+Inspect the VPC and subnets:
 
 ```bash
-hostname
-aws --version
-aws sts get-caller-identity
-```
+aws ec2 describe-vpcs --region <REGION> --output table
 
-The identity returned by `get-caller-identity` is important. Continue to the IAM section below before attempting EKS provisioning.
-
----
-
-## 7. Step 2 — Confirm EKS provisioning permissions
-
-The current Jump Server EC2 role is:
-
-```text
-my-devops-lab-learning-ec2-ssm-role
-```
-
-It has `AmazonSSMManagedInstanceCore` for Systems Manager connectivity. That policy does **not** automatically grant all permissions needed to create VPC networking, EKS, IAM roles and policies, OIDC resources, add-ons, and node groups.
-
-### Required approach
-
-Use an approved, dedicated EKS provisioning role with permissions scoped to the resources and actions required by this Terraform project. Where appropriate, allow the Jump Server's instance role to assume that provisioning role.
-
-The exact IAM policy must be designed and approved for the account's security requirements. Do not blindly attach broad administrator permissions as a permanent solution.
-
-After the approved role-assumption configuration is in place, configure the AWS CLI on the Jump Server to use that role and verify:
-
-```bash
-aws sts get-caller-identity
-```
-
-The returned account and assumed-role identity must be the intended EKS provisioning identity.
-
-**Stop here if the identity is still only the SSM instance role and does not have EKS provisioning permissions.**
-
-Do not put long-lived IAM user access keys in shell history, `.env` files, Terraform variables, Git, or on the Jump Server.
-
----
-
-## 8. Step 3 — Inspect the existing VPC and subnet ranges
-
-Run these commands from the Jump Server using the approved AWS identity.
-
-```bash
-aws ec2 describe-vpcs \
-  --vpc-ids vpc-08fa59cffde6d642d \
-  --region ap-south-1
-```
-
-List all subnets in the VPC:
-
-```bash
 aws ec2 describe-subnets \
-  --filters Name=vpc-id,Values=vpc-08fa59cffde6d642d \
-  --region ap-south-1 \
+  --filters Name=vpc-id,Values=<YOUR_VPC_ID> \
+  --region <REGION> \
   --query 'Subnets[*].[SubnetId,CidrBlock,AvailabilityZone,State]' \
   --output table
 ```
 
-Confirm all of the following:
+Confirm your proposed private subnet CIDRs are inside the VPC and do not overlap existing subnets.
 
-1. The VPC ID and CIDR match the intended Jump Server VPC.
-2. The existing public subnet is the expected subnet.
-3. `10.0.2.0/24` and `10.0.3.0/24` are not already allocated.
-4. The two private CIDRs do not overlap with any existing subnet.
-5. The selected Availability Zones are available in the Region.
-6. The public subnet has a route to the existing Internet Gateway.
+### Step 3 — Connect to the Jump Server using SSM
 
-The NAT Gateway for this lab is created in the existing public subnet. That subnet therefore needs a working route to the Internet Gateway.
-
-Never select subnet CIDRs based only on this README. The live VPC is the source of truth.
-
----
-
-## 9. Step 4 — Reuse the existing Terraform S3 backend
-
-**Do not create a new S3 bucket for this project.** The lab already has an existing Terraform backend bucket.
-
-Current backend configuration:
-
-| Setting | Value |
-|---|---|
-| Bucket | `payment-platform-tfstate-536202634942-ap-south-1` |
-| Region | `ap-south-1` |
-| State key | `project_eks_cluster/terraform.tfstate` |
-| Encryption | Enabled |
-| Versioning | Enabled |
-| State locking | `use_lockfile = true` |
-
-This bucket is separate from the Jump Server Ansible transfer bucket:
-
-```text
-afzal-jump-server-ansible-transfer-20261121
-```
-
-Do not confuse these two buckets. The Ansible transfer bucket is not the Terraform backend for this EKS repository.
-
-### Prepare the backend file
-
-On the Jump Server, after cloning this repository:
+Run on your workstation:
 
 ```bash
-cp backend.hcl.example backend.hcl
+aws sts get-caller-identity
+
+aws ssm start-session \
+  --target <YOUR_JUMP_SERVER_INSTANCE_ID> \
+  --region <REGION>
 ```
 
-The backend configuration should contain the existing bucket, state key, Region, encryption, and lockfile setting. A typical `backend.hcl` for this project is:
+Inside the SSM session:
 
-```hcl
-bucket       = "payment-platform-tfstate-536202634942-ap-south-1"
-key          = "project_eks_cluster/terraform.tfstate"
-region       = "ap-south-1"
-encrypt      = true
-use_lockfile = true
+```bash
+hostname
+aws --version
+terraform version
+kubectl version --client
+aws sts get-caller-identity
 ```
 
-Check the actual `backend.hcl.example` in this repository and preserve its expected settings.
+Confirm the AWS account and identity. Before provisioning EKS, ensure the active identity is the approved EKS provisioning identity.
 
-The bucket has already been verified as existing, with versioning and public-access blocking enabled. Do not delete it during project cleanup. Keep its state object and version history.
+### Step 4 — Clone Repository 02 on the Jump Server
 
-The AWS identity used by Terraform must have the required S3 permissions for this state key and the required lockfile operations. Follow your organization's least-privilege policy.
-
----
-
-## 10. Step 5 — Clone Repository 02 on the Jump Server
-
-Run these commands **inside the SSM session on the Jump Server**:
+Run inside the SSM session:
 
 ```bash
 mkdir -p ~/devops-projects
@@ -364,261 +201,247 @@ cd ~/devops-projects
 
 git clone https://github.com/mohdafzalalbd/project_eks_cluster.git
 cd project_eks_cluster
-```
 
-Confirm that you are in the correct repository:
-
-```bash
-pwd
 git remote -v
 ls -la
 ```
 
-Prepare the local configuration files:
+If the repository already exists on the Jump Server, inspect local changes before updating:
+
+```bash
+cd ~/devops-projects/project_eks_cluster
+git status --short
+git pull
+```
+
+Do not overwrite uncommitted work.
+
+## Configure Repository 02
+
+After cloning, configure **your own** backend, network IDs, Jump Server security group ID and public API allowlist.
+
+### Step 5 — Configure a dedicated Terraform S3 backend
+
+The public repository must not depend on the maintainer's private state bucket. Create a dedicated S3 bucket in your AWS account and Region. Enable:
+
+- S3 bucket versioning.
+- Server-side encryption.
+- S3 Block Public Access.
+- Terraform state locking using S3 lockfiles (`use_lockfile = true`).
+
+Use a globally unique bucket name. Do not use Repository 01's Ansible transfer bucket as the EKS Terraform backend.
+
+Copy and edit the example:
 
 ```bash
 cp backend.hcl.example backend.hcl
-cp terraform.tfvars.example terraform.tfvars
+nano backend.hcl
 ```
 
-Edit the files using an editor available on the Jump Server, for example:
+Set your own bucket and state key:
+
+```hcl
+bucket       = "YOUR-UNIQUE-TERRAFORM-STATE-BUCKET"
+key          = "project_eks_cluster/terraform.tfstate"
+region       = "YOUR_AWS_REGION"
+encrypt      = true
+use_lockfile = true
+```
+
+The AWS identity used by Terraform needs permissions to read/write the state object and manage its lockfile. Keep the bucket and state key persistent across EKS destroy/recreate cycles. Do not delete the state object to reset the lab.
+
+### Step 6 — Configure terraform.tfvars
+
+Copy the example:
 
 ```bash
-nano backend.hcl
+cp terraform.tfvars.example terraform.tfvars
 nano terraform.tfvars
 ```
 
-### Configure `terraform.tfvars`
+Update these values using the **current outputs from your own Repository 01 deployment**:
 
-Use the actual values from the live Jump Server VPC. The current lab values are:
+| Variable | What to enter |
+|---|---|
+| `aws_region` | Region used by the existing VPC and Jump Server |
+| `vpc_id` | Current VPC ID from Repository 01 |
+| `public_subnet_id` | Current public subnet ID from Repository 01 |
+| `jump_server_security_group_id` | Current Jump Server security group ID from Repository 01 |
+| `private_subnet_1a_cidr` | Unused CIDR inside your VPC |
+| `private_subnet_1b_cidr` | Second unused, non-overlapping CIDR inside your VPC |
+| `az_1a`, `az_1b` | Two available AZs in your Region |
+| `eks_public_access_cidrs` | Trusted workstation public IPv4 address with `/32` |
+
+Example only — replace placeholders with your own values:
 
 ```hcl
 project_name = "my-devops-lab"
 environment  = "learning"
+owner        = "platform-team"
 aws_region   = "ap-south-1"
 
-vpc_id            = "vpc-08fa59cffde6d642d"
-public_subnet_id  = "subnet-025c0265939dd09ba"
+vpc_id           = "vpc-REPLACE_ME"
+public_subnet_id = "subnet-REPLACE_ME"
+jump_server_security_group_id = "sg-REPLACE_ME"
+
+private_subnet_1a_cidr = "10.0.2.0/24"
+private_subnet_1b_cidr = "10.0.3.0/24"
+
+az_1a = "ap-south-1a"
+az_1b = "ap-south-1b"
 
 cluster_name = "my-devops-lab-eks"
 eks_version  = "1.36"
 
-eks_public_access_cidrs = ["YOUR_CURRENT_PUBLIC_IP/32"]
+eks_public_access_cidrs = ["YOUR_WORKSTATION_PUBLIC_IP/32"]
+cluster_enabled_log_types = []
+
+node_instance_types     = ["t3.medium", "t3a.medium"]
+node_group_min_size     = 2
+node_group_desired_size = 2
+node_group_max_size     = 3
+node_disk_size          = 20
 ```
 
-This is an illustrative subset of the current lab variables. Keep all other required variables from `terraform.tfvars.example`, including the private subnet CIDRs, Availability Zones, and node group settings. Do not delete required variables.
+The values are examples from the learning lab, not universal recommendations. Verify EKS version support, instance availability, CIDR capacity and cost in your Region.
 
-Replace `YOUR_CURRENT_PUBLIC_IP/32` with the current public IPv4 address of the workstation that needs public EKS API access. The Jump Server can access the private endpoint from inside the VPC. If your workstation's public IP changes, update the allowlist before relying on public endpoint access.
+#### Which public IP belongs in the EKS allowlist?
 
-Keep these files local and private:
+`eks_public_access_cidrs` controls clients connecting to the **public** EKS API endpoint. Use the public IP of the workstation/network that needs public endpoint access. Do not automatically put the Jump Server's public IP there.
 
-- `backend.hcl`
-- `terraform.tfvars`
-- Terraform state files
-- Terraform plan files
+When using the private endpoint from the Jump Server, traffic travels inside the VPC. The private endpoint still requires correct networking and security group permissions.
 
-They must not be committed to Git.
+### Step 7 — Verify identity and network inputs
 
----
+Before Terraform initialization:
 
-## 11. Step 6 — Initialize, format, validate, and plan
+```bash
+aws sts get-caller-identity
 
-Run from the EKS repository directory on the Jump Server.
+aws ec2 describe-vpcs \
+  --vpc-ids <YOUR_VPC_ID> \
+  --region <REGION>
 
-### Initialize the existing backend
+aws ec2 describe-subnets \
+  --subnet-ids <YOUR_PUBLIC_SUBNET_ID> \
+  --region <REGION>
+
+aws ec2 describe-security-groups \
+  --group-ids <YOUR_JUMP_SERVER_SECURITY_GROUP_ID> \
+  --region <REGION>
+```
+
+Confirm all IDs belong to the same AWS account, Region and VPC. Recheck the subnet inventory for CIDR conflicts. Confirm the public subnet has a working route to the Internet Gateway; Repository 02 creates its NAT Gateway in that public subnet.
+
+## Deploy and verify EKS
+
+### Step 8 — Initialize, format and validate
+
+From the Repository 02 root directory on the Jump Server:
 
 ```bash
 terraform init -backend-config=backend.hcl
-```
-
-Terraform should initialize the S3 backend using the existing bucket and this repository's state key.
-
-Do not change the state key to another project's key. Do not point this repository at the Jump Server Terraform state.
-
-### Format and validate
-
-```bash
 terraform fmt -recursive
 terraform validate
 ```
 
-Resolve any validation errors before continuing.
+Terraform must initialize against **your own EKS state key**. Do not point this repository at Repository 01's state.
 
-### Generate a fresh plan
+### Step 9 — Generate and review the plan
 
 ```bash
 terraform plan -out=tfplan
 ```
 
-Generate this plan on the Jump Server after cloning the current repository. Do not copy or reuse an old plan generated on another machine or from an earlier version of the code.
-
-### Review the plan carefully
-
-The expected initial plan from the earlier local review was:
-
-```text
-Plan: 25 to add, 0 to change, 0 to destroy.
-```
-
-This is a historical reference, **not a guarantee**. The live plan may differ because AWS state, provider behavior, or repository code may have changed.
-
-The plan should create the EKS-owned resources, such as:
+Review the complete plan. The EKS project creates resources such as:
 
 - Two private subnets.
 - NAT Gateway and Elastic IP.
-- Private route table and associations.
-- EKS cluster and its IAM role.
-- EKS managed node group and worker IAM resources.
+- Private route table and subnet associations.
+- EKS control plane and cluster IAM role.
+- Managed Spot node group and worker IAM resources.
 - OIDC provider.
-- EKS managed add-ons.
+- VPC CNI, CoreDNS, kube-proxy and EBS CSI managed add-ons.
 - EBS CSI IAM integration.
-- Required EKS discovery tags on the existing public subnet.
+- EKS discovery tags on the existing public subnet.
+- An ingress rule allowing the Jump Server security group to reach the EKS API on TCP 443.
 
-The plan must **not** create, replace, or destroy:
+The exact resource count can vary. Do not use a historical resource count as an approval criterion.
 
-- The existing VPC.
-- The existing public subnet.
-- The existing Internet Gateway.
-- The Jump Server EC2 instance.
-- The Jump Server security group or SSM role/profile.
+The plan must **not** create, replace or destroy the existing VPC, public subnet, Internet Gateway, Jump Server EC2 instance, Jump Server security group or Jump Server IAM role/profile.
 
-The EKS project manages specific discovery tag keys on the existing public subnet. During EKS cleanup, Terraform may remove the tag keys it manages. This does not mean it owns or destroys the subnet.
+If the plan proposes unexpected changes, stop and investigate. Never approve a plan you do not understand.
 
-If the plan proposes unexpected changes to foundational networking or Jump Server resources, stop and investigate. Do not apply a plan you do not understand.
-
----
-
-## 12. Step 7 — Deploy the EKS infrastructure
-
-Only after confirming all of the following:
-
-- The AWS identity is the approved EKS provisioning role.
-- The backend is the existing EKS state key.
-- The VPC and subnet IDs are correct.
-- Private subnet CIDRs are unused and non-overlapping.
-- The EKS version is supported in the selected Region.
-- The public API CIDR allowlist is correct.
-- The Terraform plan has been reviewed and contains no unexpected changes.
-
-Apply the saved plan:
+### Step 10 — Apply the reviewed plan
 
 ```bash
 terraform apply tfplan
 ```
 
-Terraform will create the EKS infrastructure. Cluster and node group provisioning can take several minutes.
+Wait for Terraform to finish. EKS cluster and managed node group creation can take several minutes.
 
-If the plan becomes stale or Terraform reports that it cannot apply it, generate and review a new plan. Do not blindly retry an old plan.
+If the saved plan becomes stale or apply fails after infrastructure changes, generate a fresh plan and review it. Do not repeatedly apply an old plan.
 
----
+### Step 11 — Configure kubectl
 
-## 13. Step 8 — Configure kubectl and verify the cluster
-
-After Terraform completes successfully, configure kubeconfig from the Jump Server:
+Use the cluster name and Region from your `terraform.tfvars`:
 
 ```bash
 aws eks update-kubeconfig \
-  --name my-devops-lab-eks \
-  --region ap-south-1
+  --name <YOUR_EKS_CLUSTER_NAME> \
+  --region <YOUR_AWS_REGION>
 ```
 
-Check cluster access:
+### Step 12 — Verify nodes, system pods and add-ons
 
 ```bash
 kubectl cluster-info
 kubectl get nodes -o wide
-kubectl get pods -A
+kubectl get pods -A -o wide
 kubectl get svc -A
-```
 
-Check the node group:
-
-```bash
 aws eks list-nodegroups \
-  --cluster-name my-devops-lab-eks \
-  --region ap-south-1
-```
+  --cluster-name <YOUR_EKS_CLUSTER_NAME> \
+  --region <YOUR_AWS_REGION>
 
-Check the managed add-ons:
-
-```bash
 aws eks list-addons \
-  --cluster-name my-devops-lab-eks \
-  --region ap-south-1
+  --cluster-name <YOUR_EKS_CLUSTER_NAME> \
+  --region <YOUR_AWS_REGION>
 ```
 
-Check Terraform outputs:
+Expected validation:
 
-```bash
-terraform output
-```
+- EKS cluster status is `ACTIVE`.
+- Managed node group status is `ACTIVE`.
+- Worker nodes become `Ready`.
+- CoreDNS, aws-node (VPC CNI), kube-proxy and EBS CSI pods are healthy.
+- EKS add-ons report healthy status.
 
-A healthy cluster should show the expected worker nodes in `Ready` state. If nodes do not join, troubleshoot IAM, node group health, private subnet routing, NAT connectivity, DNS, and security group rules before deploying applications.
-
----
-
-## 14. Step 9 — Verify EKS add-ons and EBS CSI
-
-The lab configures EKS managed add-ons, including:
-
-- VPC CNI.
-- CoreDNS.
-- kube-proxy.
-- AWS EBS CSI driver.
-
-List add-ons:
-
-```bash
-aws eks list-addons \
-  --cluster-name my-devops-lab-eks \
-  --region ap-south-1
-```
-
-Inspect the EBS CSI add-on:
+Inspect add-on details when needed:
 
 ```bash
 aws eks describe-addon \
-  --cluster-name my-devops-lab-eks \
+  --cluster-name <YOUR_EKS_CLUSTER_NAME> \
   --addon-name aws-ebs-csi-driver \
-  --region ap-south-1
+  --region <YOUR_AWS_REGION>
+
+kubectl get pods -n kube-system -o wide
 ```
 
-Check the CSI pods:
+The EBS CSI driver enables Kubernetes persistent volumes backed by EBS. PVC testing can create billable storage. Delete test PVCs and volumes when finished, following the storage reclaim policy.
 
-```bash
-kubectl get pods -n kube-system | grep ebs-csi
-```
+## Kubernetes practice
 
-The EBS CSI driver uses its dedicated IAM integration through the cluster OIDC provider. Verify the IAM role and add-on health if volume provisioning fails.
-
-When testing a PersistentVolumeClaim, verify that it becomes `Bound` and that the expected EBS volume is provisioned. Remember that EBS volumes incur charges while they exist.
-
----
-
-## 15. Step 10 — Kubernetes practice exercises
-
-Once the cluster is healthy, use it for hands-on practice.
-
-### Exercise 1 — Deploy an application
+Start with a small workload:
 
 ```bash
 kubectl create deployment nginx --image=nginx
 kubectl get deployments
 kubectl get pods -o wide
-```
 
-### Exercise 2 — Scale the deployment
-
-```bash
 kubectl scale deployment nginx --replicas=3
 kubectl get pods -o wide
-```
 
-Observe how Kubernetes schedules pods across available worker nodes.
-
-### Exercise 3 — Expose the application internally
-
-```bash
 kubectl expose deployment nginx \
   --port=80 \
   --target-port=80 \
@@ -627,7 +450,7 @@ kubectl expose deployment nginx \
 kubectl get svc nginx
 ```
 
-### Exercise 4 — Inspect and troubleshoot
+Inspect and troubleshoot:
 
 ```bash
 kubectl describe deployment nginx
@@ -636,539 +459,317 @@ kubectl get events --sort-by=.metadata.creationTimestamp
 kubectl logs deployment/nginx
 ```
 
-### Exercise 5 — Clean up the practice workload
+Clean up:
 
 ```bash
 kubectl delete service nginx
 kubectl delete deployment nginx
 ```
 
-Further learning ideas:
+Further exercises: YAML manifests, namespaces, ConfigMaps, Secrets, readiness/liveness probes, resource requests and limits, rolling updates, rollbacks, scheduling, topology spread, Helm and PersistentVolumeClaims.
 
-- Deploy an application using YAML manifests.
-- Configure readiness and liveness probes.
-- Practise ConfigMaps and Secrets.
-- Deploy an application with resource requests and limits.
-- Practise rolling updates and rollbacks.
-- Test pod rescheduling after a worker node interruption.
-- Deploy a PersistentVolumeClaim and understand EBS provisioning.
-- Explore Helm charts and Kubernetes namespaces.
+Be careful with Kubernetes Services of type `LoadBalancer`: they can create billable AWS load balancers. Persistent volumes can leave billable EBS volumes behind.
 
-Clean up any Kubernetes `Service` of type `LoadBalancer` and persistent storage resources when finished. Such resources can create separately billable AWS infrastructure.
+## Troubleshooting
 
----
+This section includes the two important networking/state issues encountered while building this lab, followed by other common failure patterns. Diagnose the failing layer before changing IAM, routes or security groups.
 
-## 16. Cost and availability considerations
+### Issue 1 — kubectl timed out connecting to the private EKS endpoint
 
-This lab is designed to reduce learning costs, not to provide production-grade availability.
+**Symptom**
 
-| Component | Cost / operational consideration |
+```text
+dial tcp <PRIVATE_EKS_ENDPOINT_IP>:443: i/o timeout
+```
+
+The endpoint hostname resolved to a private IP, but `kubectl cluster-info` timed out. DNS resolution worked; TCP connectivity to port 443 did not.
+
+**Root cause**
+
+The EKS cluster security group did not have an ingress rule allowing HTTPS (TCP 443) from the Jump Server security group. Its self-referencing rule did not allow the Jump Server security group.
+
+**Diagnostics**
+
+1. Confirm that the cluster is active and retrieve its cluster security group ID:
+
+```bash
+aws eks describe-cluster \
+  --name <CLUSTER_NAME> \
+  --region <REGION> \
+  --query 'cluster.[status,resourcesVpcConfig.clusterSecurityGroupId,resourcesVpcConfig.endpointPrivateAccess,resourcesVpcConfig.endpointPublicAccess]'
+```
+
+2. Retrieve the Jump Server security group ID from Repository 01 outputs.
+3. Inspect the EKS cluster security group rules:
+
+```bash
+aws ec2 describe-security-group-rules \
+  --filters Name=group-id,Values=<EKS_CLUSTER_SECURITY_GROUP_ID> \
+  --region <REGION>
+```
+
+4. From the Jump Server, test DNS and TCP 443:
+
+```bash
+getent hosts <EKS_CLUSTER_ENDPOINT_HOSTNAME>
+nc -vz -w 5 <RESOLVED_PRIVATE_IP> 443
+kubectl cluster-info
+```
+
+**Fix**
+
+The current Repository 02 Terraform configuration manages the ingress rule in `security_groups.tf`. It allows TCP 443 from `jump_server_security_group_id` to the EKS cluster security group. Set the current Jump Server security group ID in `terraform.tfvars`.
+
+For a fresh deployment, Terraform creates this rule automatically.
+
+If the rule already exists because it was created manually through AWS CLI or the Console, import it into the matching Terraform resource instead of creating a duplicate:
+
+```bash
+aws ec2 describe-security-group-rules \
+  --filters Name=group-id,Values=<EKS_CLUSTER_SECURITY_GROUP_ID> \
+  --region <REGION>
+
+terraform import \
+  aws_vpc_security_group_ingress_rule.jump_to_eks_api \
+  <EXISTING_SECURITY_GROUP_RULE_ID>
+
+terraform plan
+```
+
+Review any differences. In this lab, importing the existing rule exposed a tag-related in-place difference. After reviewing and applying the expected change, a later `terraform plan` returned:
+
+```text
+No changes. Your infrastructure matches the configuration.
+```
+
+The EKS cluster security group itself is created by EKS. Repository 02 manages the specific ingress rule, not ownership of the EKS-generated security group.
+
+### Issue 2 — A manually created AWS security group rule was missing from Terraform state
+
+**Why it happens**
+
+A resource created through AWS CLI or the AWS Console exists in AWS, but Terraform does not automatically know that it should manage it. Terraform configuration and Terraform state must be reconciled.
+
+**Correct approach**
+
+1. Add the matching Terraform resource configuration.
+2. Confirm the AWS security group rule ID and its attributes.
+3. Import the existing rule into the correct Terraform resource address.
+4. Run `terraform plan`.
+5. Review and apply only expected differences, such as tags.
+6. Run `terraform plan` again and confirm no drift.
+
+Do not delete and recreate a working rule just to make Terraform aware of it. Verify the rule ID before importing it.
+
+### Other common problems
+
+| Symptom | What to check |
 |---|---|
-| EKS control plane | Has an hourly charge while the cluster exists. |
-| NAT Gateway | Has hourly and data-processing charges. |
-| Elastic IP | May incur charges depending on AWS public IPv4 billing rules and usage. |
-| Spot worker nodes | Usually reduce compute cost, but can be interrupted by AWS. |
-| EBS volumes | Continue to incur charges while provisioned. |
-| Load Balancers | Kubernetes `LoadBalancer` services can create billable AWS load balancers. |
-| CloudWatch | Log ingestion, storage, and metrics can add costs. |
-| Jump Server | Continues to incur EC2 and related charges while running. |
+| `AccessDenied` during Terraform | Run `aws sts get-caller-identity`; verify the provisioning role and permissions for the failing resource. |
+| `terraform init` cannot access S3 | Check bucket name, Region, state key, S3 permissions and lockfile permissions. |
+| Data source cannot find VPC/subnet/IGW | Check account, Region, VPC ID, public subnet ID and IGW attachment. |
+| CIDR overlap or subnet creation failure | List every subnet in the VPC; choose unused CIDRs inside the VPC range. |
+| Public EKS endpoint timeout | Check the current client public IP and `eks_public_access_cidrs`. |
+| Private EKS endpoint timeout | Check DNS, route path, cluster SG ingress from Jump Server SG on TCP 443, and NACLs if customized. |
+| Node group not ACTIVE / nodes not Ready | Inspect node group health, node IAM role, private subnet routes, NAT egress, DNS and cluster networking. |
+| Pods cannot pull images | Check node egress through NAT, DNS, image name/tag and registry permissions. |
+| CoreDNS pods unhealthy | Check node readiness, VPC CNI, kube-system events and CoreDNS logs. |
+| EBS PVC remains Pending | Describe the PVC; inspect events, EBS CSI add-on health, IAM/OIDC integration and StorageClass. |
+| SSM session cannot start | Check SSM Online status, instance profile, SSM agent, outbound HTTPS connectivity and local Session Manager plugin. |
 
-### Important architecture trade-offs
+Useful diagnostics:
 
-- This lab uses one NAT Gateway for the two private subnets to reduce cost.
-- A single NAT Gateway is a single point of failure for outbound connectivity and is not a multi-AZ highly available design.
-- Spot capacity can be interrupted. It is suitable for learning and cost-conscious workloads, but workloads must tolerate interruption.
-- Production environments may require NAT Gateways per AZ, more resilient capacity choices, stronger monitoring, backup policies, and additional security controls.
-- Control-plane logging is disabled by default in the current lab configuration. Enable and budget for it when practising observability.
+```bash
+aws sts get-caller-identity
+aws eks describe-cluster --name <CLUSTER_NAME> --region <REGION>
+aws eks describe-nodegroup \
+  --cluster-name <CLUSTER_NAME> \
+  --nodegroup-name <NODEGROUP_NAME> \
+  --region <REGION>
 
-Check AWS billing and Cost Explorer during and after every lab session. Destroy resources when they are no longer needed.
+kubectl get nodes -o wide
+kubectl get pods -A -o wide
+kubectl get events -A --sort-by=.metadata.creationTimestamp
+```
 
----
+## Cost and security
 
-## 17. Safe cleanup — destroy EKS without destroying the Jump Server
+### Cost considerations
 
-When you finish a practice session but want to keep the Jump Server for later, destroy only the EKS stack.
+This lab can create billable resources:
 
-### Step 1 — Delete Kubernetes resources that create AWS resources
+| Component | Cost consideration |
+|---|---|
+| EKS control plane | Hourly charge while the cluster exists |
+| EC2 worker nodes | Spot pricing; instances may be interrupted |
+| NAT Gateway | Hourly and data-processing charges |
+| Elastic IP / public IPv4 | Charges depend on current AWS public IPv4 pricing and usage |
+| EBS | Storage charges while volumes exist |
+| Load Balancers | AWS charges for load balancers created by Kubernetes Services/controllers |
+| CloudWatch | Log ingestion, storage and metrics can add costs |
+| Jump Server | EC2, EBS and public IPv4 costs while running |
 
-Before Terraform destroy, remove application resources that may have created AWS load balancers or persistent volumes.
+Architecture trade-offs:
 
-For example:
+- One NAT Gateway serves both private subnets to reduce cost. It is a single point of failure and is not a multi-AZ highly available design.
+- Spot worker nodes reduce compute cost but can be interrupted. Use workloads that tolerate interruption.
+- Control-plane logging is disabled by default (`cluster_enabled_log_types = []`). Enable it deliberately for observability exercises and budget for CloudWatch charges.
+- The node group defaults to two desired nodes. Reduce or destroy resources when you are not practising.
+
+Check current AWS pricing for your Region and monitor Billing / Cost Explorer. This README does not promise Free Tier eligibility or a fixed monthly cost.
+
+### Security considerations
+
+- Use SSM instead of exposing SSH to the internet.
+- Keep the public EKS API allowlist restricted to trusted client IPs; use a single trusted IPv4 address with `/32` where appropriate.
+- Use a dedicated EKS provisioning role and least privilege.
+- Do not commit credentials, private keys, state files, local variables or saved plans.
+- Keep Terraform state in a private, encrypted, versioned S3 bucket with public access blocked and lockfile support enabled.
+- Review all Terraform plans before apply or destroy.
+- Restrict outbound access further if adapting this lab for production.
+- Perform a separate security review before production use.
+
+## Destroy and rebuild
+
+### Destroy only EKS and keep the Jump Server
+
+Use the same Jump Server and EKS repository clone that created the resources.
+
+1. Remove Kubernetes workloads that create external AWS resources, especially LoadBalancer Services and test persistent storage.
+2. Check for remaining resources:
 
 ```bash
 kubectl get svc -A
 kubectl get pvc -A
 ```
 
-Delete the relevant application services and workloads using the manifests or commands used to create them. Follow the appropriate storage-retention procedure for any persistent data you need to keep.
-
-### Step 2 — Review the EKS destroy plan
-
-From the EKS repository on the Jump Server:
+3. Review the EKS destroy plan:
 
 ```bash
 terraform plan -destroy
 ```
 
-Review the plan. It should remove only resources owned by the EKS Terraform state.
-
-It must not destroy the existing VPC, public subnet, Internet Gateway, or Jump Server.
-
-### Step 3 — Destroy the EKS stack
-
-After reviewing the destroy plan:
+4. Confirm that the plan removes only EKS-owned resources. It must not destroy the existing VPC, public subnet, Internet Gateway or Jump Server.
+5. Destroy:
 
 ```bash
 terraform destroy
 ```
 
-Read the proposed actions and confirm only when the resources and scope are correct.
+6. Verify that the EKS cluster, node group, add-ons, NAT Gateway, EIP, private subnets, route table, EKS IAM roles and OIDC provider are removed as expected.
 
-### Step 4 — Verify cleanup
+Keep the EKS state bucket and state key. Do not delete the state object to reset the lab.
 
-Check AWS and Terraform to confirm that the EKS-owned resources have been removed:
+### Recreate EKS while keeping the Jump Server
 
-- EKS cluster.
-- Managed node group and worker EC2 instances.
-- EKS managed add-ons.
-- NAT Gateway.
-- NAT Elastic IP.
-- EKS private subnets.
-- Private route table and associations.
-- EKS IAM roles and policies managed by this state.
-- OIDC provider managed by this state.
-
-The existing VPC, public subnet, Internet Gateway, and Jump Server must remain.
-
-The EKS Terraform state and S3 backend bucket are intentionally preserved. Keeping the state allows Terraform to manage the lifecycle correctly when you recreate the EKS environment.
-
-### Step 5 — Recreate EKS later
-
-When you want to practise again:
-
-1. Start an SSM session to the existing Jump Server.
-2. Go to the cloned EKS repository.
-3. Confirm the backend and variables are correct.
-4. Confirm the approved EKS provisioning identity.
-5. Run `terraform init` if needed.
-6. Run `terraform plan`.
-7. Review the plan.
-8. Run `terraform apply`.
-
-Do not delete the S3 backend bucket or the EKS state object to reset the lab.
-
----
-
-## 18. Full lab shutdown — destroy EKS first, then Jump Server
-
-If you are finished with the entire lab and want to stop the Jump Server charges too:
-
-1. Destroy the EKS stack using the procedure above.
-2. Verify EKS-owned resources are removed.
-3. Exit the SSM session.
-4. Go to the local Jump Server repository on WSL.
-5. Follow **that repository's documented destroy workflow** to remove its resources.
-6. Verify the Jump Server, public networking, and VPC resources are removed as intended.
-
-Repository 01 owns the VPC, public subnet, Internet Gateway, public route table, Jump Server, security group, and SSM role/profile. Only Repository 01 should destroy those foundational resources.
-
-Do not guess a destroy script name. Read and follow the actual destroy instructions in Repository 01.
-
-**Never destroy the Jump Server/VPC first while the EKS stack still depends on that VPC.**
-
-### Preserve these S3 buckets
-
-Do not delete these buckets as part of the normal EKS or Jump Server cleanup:
-
-```text
-payment-platform-tfstate-536202634942-ap-south-1
-afzal-jump-server-ansible-transfer-20261121
-```
-
-The Terraform backend bucket contains state and version history. The Ansible transfer bucket is a separate Jump Server automation dependency. Only remove either bucket through a separately reviewed storage-retirement process after confirming no project depends on it.
-
----
-
-## 19. Rebuild the entire lab after a full cleanup
-
-Use this procedure when **both the EKS stack and the Jump Server stack have been destroyed** and you want to build the lab again from scratch.
-
-The important idea is:
-
-- Repository 01 creates a new foundational network and Jump Server.
-- The new VPC and subnet resource IDs may be different from the previous deployment.
-- Repository 02 must be configured with the **new** VPC and public subnet IDs before running its Terraform plan.
-- The EKS Terraform backend bucket and state key remain the same. Do not delete or recreate the backend bucket or manually delete the state object.
-
-### What may change after rebuilding Repository 01?
-
-| Value | What to do after recreation |
-|---|---|
-| VPC ID | Retrieve the new ID and update `vpc_id` in `terraform.tfvars`. |
-| VPC CIDR | Verify the new CIDR. Private subnet CIDRs must fit inside it and must not overlap existing subnets. |
-| Public subnet ID | Retrieve the new ID and update `public_subnet_id` in `terraform.tfvars`. |
-| Public subnet CIDR and AZ | Recheck them. Confirm the public subnet has a working route to the new/existing IGW. |
-| Internet Gateway ID | Usually changes. Repository 02 should discover the attached IGW through `data.tf`; do not hardcode its ID. |
-| Public route table ID | May change. Verify the public subnet's route to the IGW. Repository 02 should not own this route table. |
-| Jump Server EC2 instance ID | Retrieve the new ID for the next SSM session. |
-| Jump Server private/public IP | May change. Do not use an old address in scripts or allowlists. |
-| Jump Server IAM role | The role name may remain the same if Repository 01 config is unchanged, but verify the actual instance identity and permissions. |
-| EKS public API allowlist | Recheck the public IP of the workstation that will connect to the public EKS API. This is not the Jump Server public IP. |
-| Private subnet CIDRs | Can remain the same only if they fit in the rebuilt VPC and are unused. Otherwise update the two CIDR variables. |
-| EKS cluster name/version and worker settings | Can remain the same if you want the same EKS configuration and the version remains supported. |
-| S3 backend bucket and key | Keep unchanged. Reuse the existing EKS state backend. |
-
-### Step A — Recreate Repository 01
-
-On the local WSL workstation:
-
-```bash
-cd ~/112126/aws-devops-jump-server-automation
-./scripts/rebuild-jump-server.sh
-```
-
-Wait for Terraform and Ansible to complete successfully. Confirm the new Jump Server is Online in Systems Manager.
-
-### Step B — Retrieve the new foundational resource IDs
-
-Use Repository 01's Terraform working directory and its documented output workflow. The following output names were used in the previous lab; verify that they exist in the current root module:
-
-```bash
-terraform output -raw vpc_id
-terraform output -raw public_subnet_id
-terraform output -raw jump_server_instance_id
-```
-
-Record the returned values for this new deployment. If an output is not exposed, retrieve the resource ID from the corresponding Terraform output/state or AWS CLI query. Do not guess IDs.
-
-Also inspect the new VPC and all its subnets:
-
-```bash
-aws ec2 describe-vpcs \
-  --region ap-south-1 \
-  --query 'Vpcs[*].[VpcId,CidrBlock,State]' \
-  --output table
-
-aws ec2 describe-subnets \
-  --filters Name=vpc-id,Values=<NEW_VPC_ID> \
-  --region ap-south-1 \
-  --query 'Subnets[*].[SubnetId,CidrBlock,AvailabilityZone,State]' \
-  --output table
-```
-
-Confirm the new public subnet is attached to the intended VPC and its route table sends internet-bound traffic to the Internet Gateway.
-
-### Step C — Connect to the new Jump Server
-
-From local WSL:
-
-```bash
-aws sts get-caller-identity
-
-aws ssm start-session \
-  --target <NEW_JUMP_SERVER_INSTANCE_ID> \
-  --region ap-south-1
-```
-
-Inside the SSM session:
-
-```bash
-aws sts get-caller-identity
-```
-
-Confirm the AWS account and region. Then configure or assume the approved EKS provisioning role as described in Section 7. The SSM instance role alone is not sufficient unless it has separately been granted the required provisioning permissions.
-
-### Step D — Clone or update Repository 02
-
-On the new Jump Server:
-
-```bash
-mkdir -p ~/devops-projects
-cd ~/devops-projects
-
-git clone https://github.com/mohdafzalalbd/project_eks_cluster.git
-cd project_eks_cluster
-```
-
-If the repository already exists on this Jump Server, update it deliberately:
+After a successful EKS destroy:
 
 ```bash
 cd ~/devops-projects/project_eks_cluster
-git status --short
-git pull
-```
 
-Do not overwrite local work without reviewing `git status`.
-
-### Step E — Recreate local configuration files
-
-The repository examples are templates. They are not the active environment configuration.
-
-```bash
-cp backend.hcl.example backend.hcl
-cp terraform.tfvars.example terraform.tfvars
-```
-
-If the files already exist, inspect them instead of blindly overwriting them.
-
-#### Update `backend.hcl`
-
-Keep the existing EKS backend values unchanged:
-
-```hcl
-bucket       = "payment-platform-tfstate-536202634942-ap-south-1"
-key          = "project_eks_cluster/terraform.tfstate"
-region       = "ap-south-1"
-encrypt      = true
-use_lockfile = true
-```
-
-Do not change the key to the Jump Server project's state key. Do not create a new bucket.
-
-#### Update `terraform.tfvars`
-
-At minimum, verify/update these inputs using the new deployment's actual values:
-
-```hcl
-aws_region       = "ap-south-1"
-vpc_id           = "<NEW_VPC_ID>"
-public_subnet_id = "<NEW_PUBLIC_SUBNET_ID>"
-
-private_subnet_1a_cidr = "10.0.2.0/24"
-private_subnet_1b_cidr = "10.0.3.0/24"
-
-az_1a = "ap-south-1a"
-az_1b = "ap-south-1b"
-
-eks_public_access_cidrs = ["<CURRENT_WORKSTATION_PUBLIC_IP>/32"]
-```
-
-Keep all other required variables from `terraform.tfvars.example`, including project name, environment, cluster name, Kubernetes version, and node group settings.
-
-The example private CIDRs and AZs can be reused only if:
-
-1. They are within the rebuilt VPC CIDR.
-2. They do not overlap any existing subnet.
-3. Both AZs are available in the selected Region.
-4. The public subnet and private subnet design is valid for the intended EKS deployment.
-
-The value in `eks_public_access_cidrs` is the trusted **client workstation's** public IP when using the public EKS API endpoint. It is not the Jump Server's public IP. If you use only the private EKS endpoint from the Jump Server, ensure the private endpoint and VPC network path are available.
-
-### Step F — Verify data discovery and IAM before Terraform
-
-Repository 02 should read the existing VPC, public subnet, and attached Internet Gateway using the data sources in `data.tf`. The IDs supplied in `terraform.tfvars` must refer to the new deployment.
-
-Verify the AWS identity:
-
-```bash
 aws sts get-caller-identity
-```
-
-Verify the supplied IDs exist in the selected account and Region:
-
-```bash
-aws ec2 describe-vpcs \
-  --vpc-ids <NEW_VPC_ID> \
-  --region ap-south-1
-
-aws ec2 describe-subnets \
-  --subnet-ids <NEW_PUBLIC_SUBNET_ID> \
-  --region ap-south-1
-```
-
-If the data sources cannot find the VPC, subnet, or attached Internet Gateway, stop and correct the inputs or network deployment. Do not work around a discovery error by hardcoding an old resource ID elsewhere in the Terraform code.
-
-### Step G — Initialize and generate a completely fresh plan
-
-```bash
 terraform init -backend-config=backend.hcl
 terraform fmt -check -recursive
 terraform validate
-terraform plan -out=tfplan
+terraform plan
 ```
 
-Review the entire plan before applying.
-
-For a fresh EKS deployment after a successful destroy, the plan should create the EKS-owned resources in the **new** VPC. It must not create or destroy the VPC, public subnet, Internet Gateway, or Jump Server.
-
-The exact resource count is not fixed. Do not rely on an old `25 to add` plan count. Review resource names, IDs, subnet placement, IAM changes, and all create/update/destroy actions.
-
-Only after the plan is understood and approved:
+Review the plan, then apply:
 
 ```bash
-terraform apply tfplan
+terraform apply
 ```
 
-### Step H — Verify the new EKS deployment
+If the Jump Server and VPC still exist, their IDs should remain the same. Still verify the live values and public API allowlist before applying.
 
-```bash
-aws eks update-kubeconfig \
-  --name <EKS_CLUSTER_NAME> \
-  --region ap-south-1
+### Full rebuild after destroying Repository 01
 
-kubectl get nodes -o wide
-kubectl get pods -A
-kubectl get svc -A
-```
+If you destroy the Jump Server and foundational VPC, a later deployment of Repository 01 may create new VPC, public subnet, Jump Server and security group IDs.
 
-The cluster name can remain the same if that is the intended configuration. The underlying VPC and subnet IDs will be the new ones.
+After redeploying Repository 01, update these values in Repository 02's local `terraform.tfvars`:
 
-### Quick rule: what must be refreshed every full rebuild?
+1. `vpc_id`
+2. `public_subnet_id`
+3. `jump_server_security_group_id`
+4. Private subnet CIDRs and AZs, if the new VPC design requires different values
+5. `eks_public_access_cidrs`, if the trusted workstation's public IP changed
 
-1. New Jump Server instance ID for SSM.
-2. New VPC ID in `terraform.tfvars`.
-3. New public subnet ID in `terraform.tfvars`.
-4. VPC CIDR, existing subnet inventory, private CIDR availability, and AZ selection.
-5. Current workstation public IP in `eks_public_access_cidrs`, if public endpoint access is required.
-6. AWS identity and EKS provisioning-role permissions.
+Also retrieve the new Jump Server instance ID for SSM.
 
-Keep the EKS backend bucket/key and the repository's Terraform code unchanged unless the architecture itself is intentionally being changed.
+Keep the EKS backend bucket and state key persistent. Before reusing EKS state after a full teardown, verify that the previous EKS resources were successfully destroyed and that the state reflects the completed destroy. Never delete a state object to force Terraform to recreate resources.
 
----
+### Destroy the entire lab
 
-## 20. Troubleshooting
+**Order matters:**
 
-### Terraform reports AccessDenied
+1. Destroy EKS using Repository 02.
+2. Verify EKS resources are gone.
+3. Exit the SSM session.
+4. Follow Repository 01's own documented destroy procedure from your workstation.
+5. Verify foundational resources are removed as intended.
 
-- Run `aws sts get-caller-identity`.
-- Confirm that the intended EKS provisioning role is active.
-- Confirm that the role has the required permissions for the resources being managed.
-- Confirm S3 backend and lockfile permissions.
-- Do not solve this by storing permanent IAM user keys on the Jump Server.
+Never destroy the VPC or Jump Server first while EKS still depends on that network.
 
-### Terraform cannot access the S3 backend
+Do not automatically delete either S3 bucket during normal cleanup. Terraform state and Ansible transfer storage are separate dependencies; retire them only after confirming that no project uses them.
 
-- Confirm the bucket name is exactly `payment-platform-tfstate-536202634942-ap-south-1`.
-- Confirm Region `ap-south-1`.
-- Confirm the state key is `project_eks_cluster/terraform.tfstate`.
-- Confirm the active AWS identity can access the state and lockfile.
-- Do not create a replacement bucket or point to another project's state.
+## Git hygiene
 
-### CIDR conflict
+Keep reusable source and examples in Git. Keep local runtime configuration private.
 
-List all subnets in the VPC. Choose two unused, non-overlapping CIDR ranges inside the VPC CIDR. Update the variables and review a fresh plan.
+**Commit:** Terraform `.tf` files, `.terraform.lock.hcl`, `README.md`, `backend.hcl.example`, `terraform.tfvars.example` and reusable scripts.
 
-### NAT Gateway creation or connectivity failure
+**Do not commit:**
 
-- Confirm the public subnet is correct.
-- Confirm its route table has a route to the existing Internet Gateway.
-- Check Elastic IP and NAT Gateway quotas.
-- Inspect the private route table and its default route to the NAT Gateway.
+- `.terraform/`
+- `terraform.tfstate`, backups or state exports
+- `backend.hcl`
+- `terraform.tfvars`
+- `tfplan`, `*.tfplan` or other saved plans
+- AWS credentials, access keys, session tokens or private keys
 
-### EKS API timeout
-
-- Check whether the cluster is active.
-- Check the public endpoint CIDR allowlist if connecting through the public endpoint.
-- Confirm the current public IP has not changed.
-- From the Jump Server, verify connectivity through the private EKS endpoint and the required network path.
-
-### Worker nodes fail to join
-
-Inspect:
-
-- Managed node group health and health issues.
-- Worker node IAM role and required policies.
-- Private subnet selection.
-- Private route table and NAT connectivity.
-- DNS resolution and relevant security group rules.
-- EKS cluster and node group version compatibility.
-
-### EBS PVC remains Pending
-
-```bash
-kubectl describe pvc <PVC_NAME>
-kubectl get pods -n kube-system
-kubectl get events -A --sort-by=.metadata.creationTimestamp
-kubectl logs -n kube-system deployment/ebs-csi-controller
-```
-
-Check the EBS CSI add-on health, OIDC provider, service account role association, IAM permissions, and storage class configuration.
-
----
-
-## 21. Git and repository hygiene
-
-Commit source code and reusable examples, not local runtime files or secrets.
-
-Expected files to keep under version control include:
-
-- Terraform `.tf` source files.
-- `.terraform.lock.hcl`.
-- `README.md`.
-- `backend.hcl.example`.
-- `terraform.tfvars.example`.
-- Relevant scripts and documentation.
-
-Do not commit:
-
-- `.terraform/`.
-- `terraform.tfstate` or backup state files.
-- `backend.hcl`.
-- `terraform.tfvars`.
-- `tfplan` or `*.tfplan`.
-- AWS credentials, access keys, session tokens, or other secrets.
-
-Before staging, inspect:
+Before committing:
 
 ```bash
 git status --short
-git check-ignore -v tfplan
 git diff --check
+git check-ignore -v backend.hcl terraform.tfvars tfplan
 ```
 
-Review the staged changes before committing:
+Stage and inspect files deliberately. Do not blindly stage local configuration or generated artifacts.
 
-```bash
-git add .gitignore '*.tf' .terraform.lock.hcl README.md \
-  backend.hcl.example terraform.tfvars.example
-
-git status --short
-git diff --cached --check
-git diff --cached --stat
-```
-
-If the repository contains additional source files that should be versioned, stage them deliberately after reviewing their contents. Do not use `git add .` until you have confirmed that no local secrets, state, plans, or generated files can be included.
-
----
-
-## 22. Final lifecycle checklist
+## Final lifecycle checklist
 
 ### Start a learning session
 
-- [ ] If this is a full rebuild, retrieve the new VPC, public subnet, and Jump Server instance IDs.
-- [ ] Update `terraform.tfvars` with the new VPC and public subnet IDs.
-- [ ] Recheck private CIDR availability, AZs, and the workstation public IP allowlist.
-- [ ] Deploy or confirm the Jump Server using Repository 01.
-- [ ] Connect through SSM.
-- [ ] Verify the AWS identity.
-- [ ] Confirm the EKS provisioning role is configured.
+- [ ] Deploy or confirm Repository 01 Jump Server.
+- [ ] Confirm SSM status is Online and connect.
+- [ ] Verify AWS identity and EKS provisioning permissions.
 - [ ] Clone or update Repository 02.
-- [ ] Confirm backend and Terraform variables.
-- [ ] Inspect the live VPC and subnet CIDRs.
-- [ ] Run Terraform init, validate, and plan.
+- [ ] Configure your own S3 backend bucket and state key.
+- [ ] Update VPC, public subnet and Jump Server security group IDs.
+- [ ] Verify private subnet CIDRs, AZs and public API allowlist.
+- [ ] Run Terraform init, format, validate and plan.
 - [ ] Review the plan before applying.
-- [ ] Deploy EKS and verify worker nodes.
-- [ ] Practise Kubernetes.
+- [ ] Deploy EKS and verify nodes, add-ons and system pods.
 
-### End a learning session but keep the Jump Server
+### End a session but keep the Jump Server
 
-- [ ] Remove Kubernetes resources that create billable AWS resources.
-- [ ] Review the EKS destroy plan.
-- [ ] Destroy the EKS stack.
+- [ ] Remove test workloads, LoadBalancer Services and test storage.
+- [ ] Review and run the EKS destroy workflow.
 - [ ] Verify EKS-owned resources are removed.
-- [ ] Keep the EKS state bucket and state history.
-- [ ] Keep the Jump Server only if you plan to use it again.
+- [ ] Preserve the EKS state bucket and state history.
 
 ### Finish the entire lab
 
-- [ ] Complete EKS cleanup first.
+- [ ] Destroy EKS first.
 - [ ] Verify EKS resources are removed.
-- [ ] Follow Repository 01's documented Jump Server destroy workflow.
-- [ ] Verify foundational resources are removed.
-- [ ] Preserve both S3 buckets unless a separately reviewed retirement process authorizes deletion.
+- [ ] Destroy Repository 01 resources using its own documented procedure.
+- [ ] Preserve or separately retire S3 buckets only after dependency review.
 
 ---
 
-## Final ownership principle
+## Maintainer
 
-**Repository 01 creates and owns the foundational VPC and Jump Server. Repository 02 reuses that network and owns the EKS layer. Each repository must use its own Terraform state. Destroy EKS first; destroy the Jump Server and VPC only after EKS has been removed.**
+Created as a practical AWS DevOps and Kubernetes learning project. Contributions, corrections and learning feedback are welcome through GitHub issues and pull requests.
+
+**Core ownership principle:** Repository 01 creates and owns the foundational VPC and Jump Server. Repository 02 reuses that network and owns the EKS layer. Keep their Terraform states separate, destroy EKS first, and never publish credentials or account-specific local configuration.
